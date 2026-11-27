@@ -19,7 +19,7 @@ if [ $status -ne 0 ]; then
 fi
 failed=0
 # Пакеты узлов полигона.
-PACKS="comfyui-krea2edit ComfyUI-Inpaint-CropAndStitch ComfyUI-Krea2-Ostris-Edit"
+PACKS="comfyui-krea2edit ComfyUI-Inpaint-CropAndStitch ComfyUI-Krea2-Ostris-Edit nastia_nodes"
 for pack in $PACKS; do
   if ! grep -qE "seconds: /comfyui/custom_nodes/$pack\$" "$log"; then
     echo "build_check: пакет $pack не загрузился"
@@ -27,7 +27,7 @@ for pack in $PACKS; do
   fi
 done
 # class_type воркера полигона: где-то в коде ядра (comfy_extras) или пакетов.
-CLASS_TYPES="Krea2EditGroundedEncode Krea2EditModelPatch TextEncodeKrea2OstrisEdit Krea2OstrisEditModelPatch InpaintCropImproved InpaintStitchImproved LoadMediaPipeFaceLandmarker MediaPipeFaceLandmarker MediaPipeFaceMask ComfyMathExpression ColorTransfer MaskComposite"
+CLASS_TYPES="Krea2EditGroundedEncode Krea2EditModelPatch TextEncodeKrea2OstrisEdit Krea2OstrisEditModelPatch InpaintCropImproved InpaintStitchImproved LoadMediaPipeFaceLandmarker MediaPipeFaceLandmarker MediaPipeFaceMask ComfyMathExpression ColorTransfer MaskComposite NastiaLoraFromUrl"
 for class_type in $CLASS_TYPES; do
   if ! grep -rqsF --include='*.py' "$class_type" /comfyui/comfy_extras /comfyui/nodes.py /comfyui/custom_nodes; then
     echo "build_check: узла $class_type нет ни в ядре, ни в пакетах"

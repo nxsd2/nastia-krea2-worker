@@ -94,6 +94,8 @@ RUN --mount=type=secret,id=face_loras,required=true set -euo pipefail; \
     echo "LoRA проб лиц в образе: $n"
 
 COPY worker_start.sh build_check.sh /nastia/
+# Наши узлы (флагманы, 27 ноя): LoRA флагмана из закрытого S3 по разовой ссылке, кэш по sha256.
+COPY nastia_nodes /comfyui/custom_nodes/nastia_nodes
 
 # Проверка сборки: ComfyUI стартует на CPU и грузит пакеты узлов; нет пакета, узла из
 # списка полигона, весов или LoRA проб — сборка падает. SKIP_BUILD_CHECK=1 — только для сборки под
