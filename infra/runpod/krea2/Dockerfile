@@ -93,9 +93,29 @@ RUN --mount=type=secret,id=face_loras,required=true set -euo pipefail; \
     mkdir -p /nastia; echo "$n" > /nastia/face_loras.count; \
     echo "LoRA проб лиц в образе: $n"
 
+# Флаги ComfyUI — настройкой шаблона NASTIA_COMFY_ARGS (этап 1 «фото на боевой», 30 ноя:
+# --use-sage-attention, --fast … пробуются на стенде без пересборки); пусто — как стоковый.
+# Дописываются в обе строки запуска main.py стокового /start.sh; не две замены — сборка падает.
+RUN sed -i 's#--log-stdout &#--log-stdout ${NASTIA_COMFY_ARGS:-} \&#' /start.sh \
+    && [ "$(grep -c 'NASTIA_COMFY_ARGS' /start.sh)" -eq 2 ]
+
+# SageAttention 1 (чистый Python на triton, что приходит с torch): включается флагом
+# --use-sage-attention в NASTIA_COMFY_ARGS, по умолчанию выключен. --no-deps — torch не трогаем.
+ARG SAGEATTENTION_VERSION=1.0.6
+RUN uv pip install --no-deps --python /opt/venv/bin/python "sageattention==${SAGEATTENTION_VERSION}" \
+    && rm -rf /root/.cache/uv
+
 COPY worker_start.sh build_check.sh /nastia/
-# Наши узлы (флагманы, 27 ноя): LoRA флагмана из закрытого S3 по разовой ссылке, кэш по sha256.
+# Наши узлы: LoRA флагмана по разовой ссылке (27 ноя); этап 1 «фото на боевой» (30 ноя) —
+# NastiaLora (кэш моделей → диск → докачка, кэш по объёму) и NastiaSaveImage (PNG/WebP).
 COPY nastia_nodes /comfyui/custom_nodes/nastia_nodes
+
+# Обработчик (этап 1 «фото на боевой», 30 ноя), как у видео-воркера: стоковый handler.py →
+# модуль comfy_stock_handler, на его место — наш (nastia_handler.py): кадр и миниатюра — в наше
+# ведро по подписанным ссылкам из задачи, ключей от ведра на воркере нет; без ссылок — стоковый
+# путь. /start.sh по-прежнему запускает /handler.py.
+COPY nastia_handler.py /nastia/
+RUN mv /handler.py /comfy_stock_handler.py && cp /nastia/nastia_handler.py /handler.py
 
 # Проверка сборки: ComfyUI стартует на CPU и грузит пакеты узлов; нет пакета, узла из
 # списка полигона, весов или LoRA проб — сборка падает. SKIP_BUILD_CHECK=1 — только для сборки под
