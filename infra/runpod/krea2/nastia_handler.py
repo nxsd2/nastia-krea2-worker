@@ -26,7 +26,9 @@
 кадр не лёг — base64, миниатюра тогда сирота в хранилище (ключ не отдаётся, безвредно).
 
 Паспорт воркера `nastia_worker` в каждом ответе: карта (`nvidia-smi`), `NASTIA_COMFY_ARGS`,
-`NASTIA_LORA_THREADS` — бэкенд и замеры видят, на чём и с какими флагами считалось.
+`NASTIA_LORA_THREADS` — бэкенд и замеры видят, на чём и с какими флагами считалось; `jobs` —
+номер задачи этого процесса (1 = холодный старт, этап 3: доля холодных в метриках), `hf_env` —
+есть ли ключ HF для запасной докачки LoRA (да/нет; сам ключ — никогда).
 
 Тайминги: узлы пишут строки в `NASTIA_TIMINGS_FILE` (`nastia_nodes/timings.py`); файл
 сбрасывается в начале задачи, строки + PUT/миниатюра — в ответ `nastia_timings`.
@@ -77,6 +79,7 @@ _targets: list[dict[str, str]] = []
 _slots: dict[str, dict[str, Any]] = {}
 _events: list[dict[str, Any]] = []
 _failed = 0
+_jobs = 0
 
 
 def _clean_targets(raw: Any) -> list[dict[str, str]]:
@@ -215,11 +218,13 @@ def _gpu_name() -> str:
     return lines[0].strip() if lines else "unknown"
 
 
-def _passport() -> dict[str, str]:
+def _passport() -> dict[str, Any]:
     return {
         "gpu": _gpu_name(),
         "comfy_args": os.environ.get("NASTIA_COMFY_ARGS", ""),
         "lora_threads": os.environ.get("NASTIA_LORA_THREADS", "8"),
+        "jobs": _jobs,
+        "hf_env": bool(os.environ.get("NASTIA_HF_TOKEN", "").strip()),
     }
 
 
@@ -250,7 +255,8 @@ def _attach_timings(result: Any) -> Any:
 
 
 def handler(job: dict) -> Any:
-    global _targets, _failed
+    global _targets, _failed, _jobs
+    _jobs += 1
     job_input = job.get("input")
     raw = job_input.pop("nastia_upload", None) if isinstance(job_input, dict) else None
     _targets, _failed = _clean_targets(raw), 0
