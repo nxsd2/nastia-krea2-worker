@@ -21,6 +21,13 @@
   **картинка не теряется** (у видео — ошибка: ролик в ответ не влезает, картинка влезает);
 * задача без ссылок (текущий бэкенд) — стоковый путь без изменений.
 
+Запись (этап 2, 30 ноя): кадр и миниатюра — параллельно, через одну сессию `requests` на воркер
+(TLS к хранилищу — раз на воркер, а не на каждый PUT). Миниатюра считается до записи (≈0,1 с CPU);
+кадр не лёг — base64, миниатюра тогда сирота в хранилище (ключ не отдаётся, безвредно).
+
+Паспорт воркера `nastia_worker` в каждом ответе: карта (`nvidia-smi`), `NASTIA_COMFY_ARGS`,
+`NASTIA_LORA_THREADS` — бэкенд и замеры видят, на чём и с какими флагами считалось.
+
 Тайминги: узлы пишут строки в `NASTIA_TIMINGS_FILE` (`nastia_nodes/timings.py`); файл
 сбрасывается в начале задачи, строки + PUT/миниатюра — в ответ `nastia_timings`.
 
@@ -34,12 +41,17 @@ import io
 import json
 import os
 import secrets
+import subprocess
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from typing import Any
 
 import comfy_stock_handler as stock
 import requests
 from PIL import Image
+from requests.adapters import HTTPAdapter
 
 # Стоковый обработчик печатает возврат `upload_image` в журнал («Uploaded … to S3: …»), поэтому
 # возвращаем только метку-жетон: ни кадр base64 (мегабайты, содержимое человека), ни ключ в журнал
@@ -55,6 +67,11 @@ ROLES = ("image", "thumb")
 THUMB_MAX_EDGE_PX = 640
 THUMB_QUALITY = 85
 THUMB_METHOD = 4
+
+# Одна сессия на воркер: соединение с хранилищем живёт между PUT и между задачами.
+_http = requests.Session()
+_http.mount("https://", HTTPAdapter(pool_connections=2, pool_maxsize=4))
+_events_lock = threading.Lock()
 
 _targets: list[dict[str, str]] = []
 _slots: dict[str, dict[str, Any]] = {}
@@ -88,7 +105,7 @@ def _put(data: bytes, target: dict[str, str]) -> None:
     last: Exception | None = None
     for attempt in range(PUT_ATTEMPTS):
         try:
-            answer = requests.put(
+            answer = _http.put(
                 target["url"],
                 data=data,
                 headers={"Content-Type": target["content_type"], "Content-Length": str(len(data))},
@@ -96,7 +113,8 @@ def _put(data: bytes, target: dict[str, str]) -> None:
             )
             if answer.status_code in (200, 201, 204):
                 print(f"nastia-upload - {target['role']} {target['ext']} {len(data)} Б положен (попытка {attempt + 1})")
-                _events.append({"kind": "put", "role": target["role"], "s": round(time.monotonic() - started, 3), "bytes": len(data), "attempts": attempt + 1})
+                with _events_lock:
+                    _events.append({"kind": "put", "role": target["role"], "s": round(time.monotonic() - started, 3), "bytes": len(data), "attempts": attempt + 1})
                 return
             last = RuntimeError(f"хранилище ответило {answer.status_code}")
             if answer.status_code < 500 and answer.status_code != 429:
@@ -136,23 +154,32 @@ class _Uploader:
         target = _take("image", ext)
         if target is None:
             return _slot({"type": "base64", "data": base64.b64encode(data).decode("ascii")})
-        try:
-            _put(data, target)
-        except RuntimeError as error:
-            _failed += 1
-            print(f"nastia-upload - кадр отдаю base64: {error}")
-            return _slot({"type": "base64", "data": base64.b64encode(data).decode("ascii")})
-        extra: dict[str, Any] = {"type": "s3_key", "data": target["key"], "bytes": len(data)}
         thumb = _take("thumb", "webp")
+        small: bytes | None = None
         if thumb is not None:
             try:
                 started = time.monotonic()
                 small = thumbnail_bytes(data)
-                _events.append({"kind": "thumb", "s": round(time.monotonic() - started, 3), "bytes": len(small)})
-                _put(small, thumb)
-                extra["thumb_key"] = thumb["key"]
+                with _events_lock:
+                    _events.append({"kind": "thumb", "s": round(time.monotonic() - started, 3), "bytes": len(small)})
             except Exception as error:  # noqa: BLE001 — без миниатюры картинка всё равно годна
-                print(f"nastia-upload - миниатюра не положена: {type(error).__name__}")
+                print(f"nastia-upload - миниатюра не собрана: {type(error).__name__}")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            frame_job = pool.submit(_put, data, target)
+            thumb_job = pool.submit(_put, small, thumb) if small is not None and thumb is not None else None
+            try:
+                frame_job.result()
+            except RuntimeError as error:
+                _failed += 1
+                print(f"nastia-upload - кадр отдаю base64: {error}")
+                return _slot({"type": "base64", "data": base64.b64encode(data).decode("ascii")})
+            extra: dict[str, Any] = {"type": "s3_key", "data": target["key"], "bytes": len(data)}
+            if thumb_job is not None:
+                try:
+                    thumb_job.result()
+                    extra["thumb_key"] = thumb["key"]
+                except RuntimeError as error:
+                    print(f"nastia-upload - миниатюра не положена: {type(error).__name__}")
         return _slot(extra)
 
 
@@ -176,6 +203,26 @@ def _relabel(result: Any) -> Any:
     return result
 
 
+@lru_cache(maxsize=1)
+def _gpu_name() -> str:
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], capture_output=True, text=True, timeout=10
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    lines = out.stdout.strip().splitlines() if out.returncode == 0 else []
+    return lines[0].strip() if lines else "unknown"
+
+
+def _passport() -> dict[str, str]:
+    return {
+        "gpu": _gpu_name(),
+        "comfy_args": os.environ.get("NASTIA_COMFY_ARGS", ""),
+        "lora_threads": os.environ.get("NASTIA_LORA_THREADS", "8"),
+    }
+
+
 def _reset_timings() -> None:
     try:
         os.remove(TIMINGS_FILE)
@@ -195,8 +242,10 @@ def _attach_timings(result: Any) -> Any:
     except OSError:
         pass
     rows.extend(_events)
-    if rows and isinstance(result, dict):
-        result["nastia_timings"] = rows
+    if isinstance(result, dict):
+        if rows:
+            result["nastia_timings"] = rows
+        result["nastia_worker"] = _passport()
     return result
 
 
