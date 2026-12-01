@@ -105,7 +105,12 @@ ARG SAGEATTENTION_VERSION=1.0.6
 RUN uv pip install --no-deps --python /opt/venv/bin/python "sageattention==${SAGEATTENTION_VERSION}" \
     && rm -rf /root/.cache/uv
 
-COPY worker_start.sh build_check.sh /nastia/
+COPY worker_start.sh build_check.sh nastia_start.sh /nastia/
+# Быстрый старт (1 дек): свой старт вместо стокового /start.sh (проверка карты параллельно с
+# ComfyUI, префетч моделей, метки фаз); режим ComfyUI-Manager «offline» — один раз здесь, а не
+# на каждом холодном старте (оплачиваемом). Стоковый /start.sh остаётся — откат: NASTIA_START=/start.sh.
+RUN chmod +x /nastia/nastia_start.sh \
+    && (comfy-manager-set-mode offline || echo "ComfyUI-Manager: режим offline не выставлен (нет команды) — не страшно")
 # Наши узлы: LoRA флагмана по разовой ссылке (27 ноя); этап 1 «фото на боевой» (30 ноя) —
 # NastiaLora (кэш моделей → диск → докачка, кэш по объёму) и NastiaSaveImage (PNG/WebP).
 COPY nastia_nodes /comfyui/custom_nodes/nastia_nodes

@@ -20,6 +20,11 @@
 #   в журнал — их число;
 # * пути — переменными (NASTIA_HF_HUB, NASTIA_COMFY_MODELS, NASTIA_START) только ради теста
 #   backend/tests/test_krea2_worker_start.py; в образе — значения по умолчанию.
+#
+# Быстрый старт (1 дек): метка старта контейнера NASTIA_T0 — до любых действий (фазы
+# запуска считаются от неё, паспорт задачи №1); дальше — /nastia/nastia_start.sh вместо
+# стокового /start.sh. Откат без пересборки: в шаблоне NASTIA_START=/start.sh.
+if [ -n "${EPOCHREALTIME:-}" ]; then export NASTIA_T0="${EPOCHREALTIME/,/.}"; else NASTIA_T0="$(date +%s)"; export NASTIA_T0; fi
 HUB=${NASTIA_HF_HUB:-/runpod-volume/huggingface-cache/hub}
 MODELS=${NASTIA_COMFY_MODELS:-/comfyui/models}
 REPO_NAME=${NASTIA_MODELS_REPO:-nastia-krea2}
@@ -41,4 +46,4 @@ done
 if [ -d "$MODELS/loras/heroines" ]; then
   echo "krea2: loras/heroines — файлов: $(find -L "$MODELS/loras/heroines" -maxdepth 1 -name '*.safetensors' | wc -l | tr -d ' ')"
 fi
-exec "${NASTIA_START:-/start.sh}"
+exec "${NASTIA_START:-/nastia/nastia_start.sh}"
