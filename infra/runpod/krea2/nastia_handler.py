@@ -19,6 +19,9 @@
   тест сверяет байты); не вышла — картинка всё равно ключом, без `thumb_key`;
 * PUT кадра не удался после повторов → кадр base64 в ответе, `nastia_upload_failed` = число:
   **картинка не теряется** (у видео — ошибка: ролик в ответ не влезает, картинка влезает);
+* хранилище не видно из ДЦ воркера (все прогревы соединения этой задачи упали по сети) → base64
+  сразу, без PUT: повторы съедали ~38 с работы карты и всё равно кончались base64 (H200, 1 дек);
+  в `nastia_timings` — `{"kind": "put_skipped", "reason": "prewarm_failed"}`;
 * задача без ссылок (текущий бэкенд) — стоковый путь без изменений.
 
 Запись (этап 2, 30 ноя): кадр и миниатюра — параллельно, через одну сессию `requests` на воркер
@@ -42,6 +45,7 @@ import base64
 import io
 import json
 import os
+import re
 import secrets
 import subprocess
 import threading
@@ -95,6 +99,8 @@ _events: list[dict[str, Any]] = []
 _failed = 0
 _jobs = 0
 _boot: dict[str, Any] = {}
+_prewarm_started = 0  # сколько прогревов запущено у текущей задачи
+_gpu_cached: str | None = None
 
 
 def _clean_targets(raw: Any) -> list[dict[str, str]]:
@@ -172,6 +178,13 @@ class _Uploader:
         target = _take("image", ext)
         if target is None:
             return _slot({"type": "base64", "data": base64.b64encode(data).decode("ascii")})
+        if _store_unreachable():
+            _failed += 1
+            _take("thumb", "webp")  # миниатюру без кадра не кладём: бэкенд сделает её из base64
+            with _events_lock:
+                _events.append({"kind": "put_skipped", "reason": "prewarm_failed"})
+            print("nastia-upload - хранилище не видно из ДЦ воркера (прогрев не прошёл) — кадр отдаю base64")
+            return _slot({"type": "base64", "data": base64.b64encode(data).decode("ascii")})
         thumb = _take("thumb", "webp")
         small: bytes | None = None
         if thumb is not None:
@@ -223,6 +236,12 @@ def _relabel(result: Any) -> Any:
 
 @lru_cache(maxsize=1)
 def _gpu_name() -> str:
+    """Имя карты по `nvidia-smi` — один раз на процесс (карта у процесса не меняется; раньше —
+    подпроцесс на каждое фото). Кусок MIG (½ RTX PRO 6000 и т. п.) в `--query-gpu=name` зовётся целой
+    картой — профиль из `nvidia-smi -L` дописывается («… MIG 2g.48gb»), иначе учёт возьмёт цену целой."""
+    global _gpu_cached
+    if _gpu_cached:
+        return _gpu_cached
     try:
         out = subprocess.run(
             ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], capture_output=True, text=True, timeout=10
@@ -230,7 +249,21 @@ def _gpu_name() -> str:
     except (OSError, subprocess.SubprocessError):
         return "unknown"
     lines = out.stdout.strip().splitlines() if out.returncode == 0 else []
-    return lines[0].strip() if lines else "unknown"
+    if not lines:
+        return "unknown"
+    profile = _mig_profile()
+    _gpu_cached = f"{lines[0].strip()} MIG {profile}" if profile else lines[0].strip()
+    return _gpu_cached
+
+
+def _mig_profile() -> str | None:
+    """Профиль MIG («2g.48gb») из `nvidia-smi -L`; целая карта или сбой — None."""
+    try:
+        out = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    found = re.search(r"\bMIG\s+(\d+g\.\d+gb)\b", out.stdout or "") if out.returncode == 0 else None
+    return found.group(1) if found else None
 
 
 def _prewarm_enabled() -> bool:
@@ -266,10 +299,22 @@ def _spawn(fn: Any, *args: Any) -> None:
 
 
 def _start_prewarm(targets: list[dict[str, str]]) -> None:
+    global _prewarm_started
     if not _prewarm_enabled():
         return
-    for origin in _origins(targets):
+    origins = _origins(targets)
+    _prewarm_started = len(origins)
+    for origin in origins:
         _spawn(_prewarm, origin, _jobs)
+
+
+def _store_unreachable() -> bool:
+    """Все прогревы этой задачи уже закончились, и ни одно соединение с хранилищем не открылось
+    (`_prewarm` пишет ok=False только на сетевую ошибку: DNS, TCP, TLS, таймаут — код ответа не важен).
+    Тогда и PUT упадёт: не тратить ~38 с карты на повторы. Прогрев ещё идёт — не ждём, PUT как обычно."""
+    with _events_lock:
+        rows = [row for row in _events if row.get("kind") == "prewarm"]
+    return _prewarm_started > 0 and len(rows) >= _prewarm_started and not any(row.get("ok") for row in rows)
 
 
 def _wait_comfy() -> float | None:
@@ -374,8 +419,9 @@ def _run_stock(job: dict) -> Any:
 
 
 def handler(job: dict) -> Any:
-    global _targets, _failed, _jobs
+    global _targets, _failed, _jobs, _prewarm_started
     _jobs += 1
+    _prewarm_started = 0
     job_input = job.get("input")
     raw = job_input.pop("nastia_upload", None) if isinstance(job_input, dict) else None
     _targets, _failed = _clean_targets(raw), 0
